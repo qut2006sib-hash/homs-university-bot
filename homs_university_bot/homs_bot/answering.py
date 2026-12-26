@@ -17,23 +17,20 @@ class Selection:
     options: list[str] = field(default_factory=list)
 
 
-def _parse_day(value: str | None) -> date | None:
-    if not value:
-        return None
-    return date.fromisoformat(value)
-
-
-def _window_ok(start: str | None, end: str | None, today: date) -> bool:
+def _joint_window(answer: Answer, source: Source) -> tuple[date, date] | None:
+    """Inclusive intersection of the answer and source validity dates."""
     try:
-        start_day = _parse_day(start)
-        end_day = _parse_day(end)
+        start = max(
+            date.fromisoformat(value) if value else date.min
+            for value in (answer.effective_from, source.effective_from)
+        )
+        end = min(
+            date.fromisoformat(value) if value else date.max
+            for value in (answer.effective_to, source.effective_to)
+        )
     except ValueError:
-        return False
-    if start_day and today < start_day:
-        return False
-    if end_day and today > end_day:
-        return False
-    return True
+        return None
+    return (start, end) if start <= end else None
 
 
 def _constraint(answer: Answer, name: str) -> str | None:
@@ -71,6 +68,9 @@ def _eligible(
     today: date,
     allow_synthetic: bool,
 ) -> list[tuple[Answer, Source]]:
+    # Keep the links even when an intermediate edition has left the active pool.
+    previous = {answer.id: answer.supersedes_answer_id for answer, _ in pairs}
+    superseded: set[str] = set()
     usable: list[tuple[Answer, Source]] = []
     for answer, source in pairs:
         if answer.status != "approved" or source is None:
@@ -80,14 +80,18 @@ def _eligible(
         synthetic = answer.is_synthetic or source.is_synthetic
         if synthetic and not allow_synthetic:
             continue
-        if not _window_ok(answer.effective_from, answer.effective_to, today):
+        window = _joint_window(answer, source)
+        if window is None or today < window[0]:
             continue
-        if not _window_ok(source.effective_from, source.effective_to, today):
-            continue
-        usable.append((answer, source))
-    # A newer version replaces the one it supersedes once it is itself servable,
-    # so the old text keeps answering until the new one takes effect.
-    superseded = {answer.supersedes_answer_id for answer, _source in usable if answer.supersedes_answer_id}
+        # A replacement that has taken effect still displaces its ancestors
+        # after expiry. A gap must go to review, not revive an obsolete rule.
+        ancestor = answer.supersedes_answer_id
+        while ancestor and ancestor not in superseded:
+            superseded.add(ancestor)
+            ancestor = previous.get(ancestor)
+        if today <= window[1]:
+            usable.append((answer, source))
+
     usable = [pair for pair in usable if pair[0].id not in superseded]
     real = [pair for pair in usable if not (pair[0].is_synthetic or pair[1].is_synthetic)]
     return real or usable

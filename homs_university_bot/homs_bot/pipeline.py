@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from homs_bot.answering import select_answer
 from homs_bot.catalog import FIELD_LABELS_AR, load_catalog
@@ -30,6 +31,10 @@ from homs_bot.text_norm import normalize_arabic
 logger = logging.getLogger(__name__)
 
 
+def university_today() -> date:
+    return datetime.now(ZoneInfo("Asia/Damascus")).date()
+
+
 def ask(
     store: Store,
     settings: Settings,
@@ -42,7 +47,7 @@ def ask(
     similarity: SimilarityIndex | None = None,
     link_clarification: bool = False,
 ) -> AskResult:
-    today = today or date.today()
+    today = today or university_today()
     original = (text or "").strip()
     normalized = normalize_arabic(original)
     catalog = load_catalog()

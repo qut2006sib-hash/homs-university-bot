@@ -8,6 +8,8 @@ from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, ErrorEvent, Message
 
+from homs_bot.answering import select_answer
+from homs_bot.callbacks import MAX_BYTES, decimal_id, resolve_choice
 from homs_bot.catalog import load_catalog
 from homs_bot.config import Settings
 from homs_bot.context_flow import (
@@ -18,6 +20,7 @@ from homs_bot.context_flow import (
 )
 from homs_bot.db import Store
 from homs_bot.keyboards import (
+    PAGE_SIZE,
     delete_confirm_keyboard,
     edit_menu_keyboard,
     faculty_keyboard,
@@ -26,8 +29,8 @@ from homs_bot.keyboards import (
     system_keyboard,
     year_keyboard,
 )
-from homs_bot.models import StudentContext
-from homs_bot.pipeline import ask, record_feedback, reject_clarification
+from homs_bot.models import Interaction, StudentContext
+from homs_bot.pipeline import ask, record_feedback, reject_clarification, university_today
 
 logger = logging.getLogger(__name__)
 router = Router()
@@ -151,74 +154,73 @@ async def on_text(message: Message, store: Store, settings: Settings) -> None:
     await message.answer(result.text, reply_markup=result_keyboard(result))
 
 
+STALE_CHOICE = "هالخيار ما عاد متاح. افتح /context أو أعد إرسال سؤالك."
+CONTEXT_FIELDS = {
+    "fac": "faculty_code",
+    "year": "academic_year",
+    "sys": "study_system",
+    "spec": "specialization_code",
+}
+
+
 @router.callback_query(F.data.startswith("onb:"))
 async def onboarding(callback: CallbackQuery, store: Store) -> None:
-    await callback.answer()
-    if callback.from_user is None or callback.data is None:
-        return
-    parts = callback.data.split(":")
-    action = parts[1] if len(parts) > 1 else ""
-    if action == "facpage":
-        page = int(parts[2])
-        await _show(callback, "اختر الكلية.", faculty_keyboard("onb", page))
-        return
-    field, value = _onboarding_value(parts)
-    if field is None or value is None:
-        return
-    ctx = apply_context_field(store, load_catalog(), callback.from_user.id, field, value)
-    nxt = next_onboarding_field(load_catalog(), ctx)
-    if nxt is None:
-        await _show(callback, _ready_text(ctx), edit_menu_keyboard())
-        return
-    text, markup = _prompt_for(nxt, ctx, "onb")
-    await _show(callback, text, markup)
-
-
-def _onboarding_value(parts: list[str]) -> tuple[str | None, str | None]:
-    if len(parts) < 3:
-        return None, None
-    kind, value = parts[1], parts[2]
-    mapping = {
-        "fac": "faculty_code",
-        "year": "academic_year",
-        "sys": "study_system",
-        "spec": "specialization_code",
-    }
-    return mapping.get(kind), value
+    await _context_click(callback, store, "onb")
 
 
 @router.callback_query(F.data.startswith("edit:"))
 async def edit_context(callback: CallbackQuery, store: Store) -> None:
-    await callback.answer()
-    if callback.from_user is None or callback.data is None:
+    await _context_click(callback, store, "edit")
+
+
+async def _context_click(callback: CallbackQuery, store: Store, prefix: str) -> None:
+    data = callback.data or ""
+    if not callback.from_user or len(data.encode("utf-8")) > MAX_BYTES:
+        await callback.answer(STALE_CHOICE)
         return
-    parts = callback.data.split(":")
-    action = parts[1] if len(parts) > 1 else ""
-    ctx = load_context(store, callback.from_user.id)
-    if action == "facpage":
-        page = int(parts[2])
-        await _show(callback, "اختر الكلية الجديدة.", faculty_keyboard("edit", page))
-        return
-    if action == "yearpage":
-        await _show(callback, "اختر السنة الدراسية.", year_keyboard("edit"))
-        return
-    if action == "syspage":
-        await _show(callback, "اختر نظام الدراسة.", system_keyboard("edit"))
-        return
-    if action == "specpage":
-        text, markup = _prompt_for("specialization_code", ctx, "edit")
-        await _show(callback, text, markup)
-        return
-    field, value = _onboarding_value(parts)
-    if field is None or value is None:
-        return
-    updated = apply_context_field(store, load_catalog(), callback.from_user.id, field, value)
+    user_id = callback.from_user.id
     catalog = load_catalog()
-    await _show(
-        callback,
-        "تحدّث السياق.\n\n" + context_summary(catalog, updated),
-        edit_menu_keyboard(),
-    )
+    ctx = load_context(store, user_id)
+    parts = data.split(":", 2)
+    if prefix == "edit" and data in {"edit:yearpage", "edit:syspage", "edit:specpage"}:
+        field = CONTEXT_FIELDS[parts[1].removesuffix("page")]
+        await callback.answer()
+        await _show(callback, *_prompt_for(field, ctx, prefix))
+        return
+    if len(parts) != 3 or parts[0] != prefix:
+        await callback.answer(STALE_CHOICE)
+        return
+    _, action, token = parts
+    if action == "facpage":
+        page = decimal_id(token)
+        if page is None or page * PAGE_SIZE >= len(catalog.faculties):
+            await callback.answer(STALE_CHOICE)
+            return
+        await callback.answer()
+        title = "اختر الكلية الجديدة." if prefix == "edit" else "اختر الكلية."
+        await _show(callback, title, faculty_keyboard(prefix, page))
+        return
+
+    field = CONTEXT_FIELDS.get(action)
+    if field is None:
+        await callback.answer(STALE_CHOICE)
+        return
+    choices = catalog.choices(field, ctx.faculty_code)
+    value = resolve_choice(data, f"{prefix}:{action}", (item.code for item in choices))
+    if value is None:
+        await callback.answer(STALE_CHOICE)
+        return
+    updated = apply_context_field(store, catalog, user_id, field, value)
+    await callback.answer()
+    if prefix == "edit":
+        text = "تحدّث السياق.\n\n" + context_summary(catalog, updated)
+        await _show(callback, text, edit_menu_keyboard())
+        return
+    nxt = next_onboarding_field(catalog, updated)
+    if nxt is None:
+        await _show(callback, _ready_text(updated), edit_menu_keyboard())
+    else:
+        await _show(callback, *_prompt_for(nxt, updated, prefix))
 
 
 @router.callback_query(F.data.startswith("del:"))
@@ -246,76 +248,103 @@ async def delete_context(callback: CallbackQuery, store: Store) -> None:
         )
 
 
+def _question(callback: CallbackQuery, store: Store, *outcomes: str) -> Interaction | None:
+    data = callback.data or ""
+    if not callback.from_user or len(data.encode("utf-8")) > MAX_BYTES:
+        return None
+    raw_id = data.partition(":")[2].partition(":")[0]
+    row_id = decimal_id(raw_id)
+    if not row_id:
+        return None
+    row = store.get_interaction(row_id)
+    if row and row.telegram_user_id == callback.from_user.id and row.outcome in outcomes:
+        return row
+    return None
+
+
 @router.callback_query(F.data.startswith("need:"))
 async def fill_needed_context(callback: CallbackQuery, store: Store, settings: Settings) -> None:
-    await callback.answer()
-    if callback.from_user is None or callback.data is None:
+    row = _question(callback, store, "need_context")
+    if row is None or not row.intent_id:
+        await callback.answer(STALE_CHOICE)
         return
-    _tag, raw_id, field, value = callback.data.split(":", 3)
-    interaction = store.get_interaction(int(raw_id))
-    if interaction is None or interaction.telegram_user_id != callback.from_user.id:
-        await _show(callback, "ما لقيت السؤال المطلوب.")
+    intent = store.get_intent(row.intent_id)
+    if not intent or intent.status != "approved" or (intent.is_synthetic and not settings.allow_synthetic):
+        await callback.answer(STALE_CHOICE)
         return
-    apply_context_field(store, load_catalog(), callback.from_user.id, field, value)
-    result = ask(
-        store,
-        settings,
-        telegram_user_id=callback.from_user.id,
-        text=interaction.original_text,
-        chosen_intent_id=interaction.intent_id,
-        parent_interaction_id=interaction.id,
+    # A student may have edited their context or a rule may have changed
+    # since Telegram displayed the keyboard. Re-evaluate without logging a query.
+    user_id = callback.from_user.id
+    today = university_today()
+    selection = select_answer(
+        store.list_answers_with_sources(row.intent_id),
+        load_context(store, user_id), today, settings.allow_synthetic,
     )
+    field = selection.field_name
+    if selection.kind != "need_context" or not field:
+        await callback.answer(STALE_CHOICE)
+        return
+    value = resolve_choice(callback.data or "", f"need:{row.id}:{field}", selection.options)
+    if value is None:
+        await callback.answer(STALE_CHOICE)
+        return
+    apply_context_field(store, load_catalog(), user_id, field, value)
+    result = ask(
+        store, settings, telegram_user_id=user_id, text=row.original_text, today=today,
+        chosen_intent_id=row.intent_id, parent_interaction_id=row.id,
+    )
+    await callback.answer()
     await _show(callback, result.text, result_keyboard(result))
 
 
 @router.callback_query(F.data.startswith("pick:") | F.data.startswith("ok:"))
 async def choose_intent(callback: CallbackQuery, store: Store, settings: Settings) -> None:
-    await callback.answer()
-    if callback.from_user is None or callback.data is None:
+    row = _question(callback, store, "clarification", "confirm")
+    if not row or not row.candidate_intent_ids or row.review_status != "pending":
+        await callback.answer(STALE_CHOICE)
         return
-    _action, raw_id, code = callback.data.split(":", 2)
-    interaction = store.get_interaction(int(raw_id))
-    if interaction is None or interaction.telegram_user_id != callback.from_user.id:
-        await _show(callback, "ما لقيت السؤال المطلوب.")
+    action = "pick" if row.outcome == "clarification" else "ok"
+    offered = {}
+    for candidate_id in row.candidate_intent_ids.split(","):
+        intent = store.get_intent(candidate_id)
+        if intent and intent.status == "approved" and (settings.allow_synthetic or not intent.is_synthetic):
+            offered[intent.code] = intent.id
+    code = resolve_choice(callback.data or "", f"{action}:{row.id}", offered)
+    if code is None:
+        await callback.answer(STALE_CHOICE)
         return
     result = ask(
-        store,
-        settings,
-        telegram_user_id=callback.from_user.id,
-        text=interaction.original_text,
-        chosen_intent_id=code,
-        parent_interaction_id=interaction.id,
-        link_clarification=True,
+        store, settings, telegram_user_id=callback.from_user.id, text=row.original_text,
+        chosen_intent_id=offered[code], parent_interaction_id=row.id, link_clarification=True,
     )
+    await callback.answer()
     await _show(callback, result.text, result_keyboard(result))
 
 
 @router.callback_query(F.data.startswith("no:"))
 async def reject_intent(callback: CallbackQuery, store: Store) -> None:
-    await callback.answer()
-    if callback.from_user is None or callback.data is None:
+    row = _question(callback, store, "clarification", "confirm")
+    if not row or callback.data != f"no:{row.id}" or row.review_status != "pending":
+        await callback.answer(STALE_CHOICE)
         return
-    interaction_id = int(callback.data.split(":", 1)[1])
     result = reject_clarification(
-        store,
-        telegram_user_id=callback.from_user.id,
-        interaction_id=interaction_id,
+        store, telegram_user_id=callback.from_user.id, interaction_id=row.id,
     )
+    await callback.answer()
     await _show(callback, result.text)
 
 
 @router.callback_query(F.data.startswith("fb:"))
 async def feedback(callback: CallbackQuery, store: Store) -> None:
-    await callback.answer()
-    if callback.from_user is None or callback.data is None:
+    row = _question(callback, store, "answered")
+    if not row or callback.data not in {f"fb:{row.id}:helpful", f"fb:{row.id}:incorrect"}:
+        await callback.answer(STALE_CHOICE)
         return
-    _tag, raw_id, verdict = callback.data.split(":", 2)
     note = record_feedback(
-        store,
-        telegram_user_id=callback.from_user.id,
-        interaction_id=int(raw_id),
-        verdict=verdict,
+        store, telegram_user_id=callback.from_user.id, interaction_id=row.id,
+        verdict=callback.data.rsplit(":", 1)[1],
     )
+    await callback.answer()
     await _show(callback, note)
 
 
